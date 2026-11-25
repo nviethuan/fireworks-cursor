@@ -1927,6 +1927,9 @@ fn tick() {
         Ok(mut pending) => std::mem::take(&mut *pending),
         Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
     };
+    // Click là tương tác thật: phải tính là "chuột vừa hoạt động", nếu không nhánh
+    // ẩn theo idle bên dưới sẽ xoá đúng đám hạt vừa tạo trong frame này.
+    let clicked = !clicks.is_empty();
     for (x, y) in clicks {
         match click_effect() {
             CLICK_FIREWORKS => spawn_firework(x, y),
@@ -2021,9 +2024,11 @@ fn tick() {
     }
     scene.was_moving = moving;
 
-    if samples.is_empty() && !cursor_moved {
+    if samples.is_empty() && !cursor_moved && !clicked {
         scene.idle_secs += dt;
     } else {
+        // Có click (kể cả khi chuột đứng yên) thì không còn coi là idle nữa, để hiệu
+        // ứng click hiện ngay thay vì bị nhánh ẩn phía dưới xoá mất.
         scene.idle_secs = 0.0;
     }
 
