@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
 
-rm -rf /Applications/MacFireworks.app                                       7s  02:53:29
+rm -rf /Applications/MacFireworks.app
 ditto dist/MacFireworks.app /Applications/MacFireworks.app
 open /Applications/MacFireworks.app

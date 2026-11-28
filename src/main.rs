@@ -45,8 +45,6 @@ extern "C" {
     fn CGRequestListenEventAccess() -> bool;
     fn CGCursorIsVisible() -> bool;
     fn CGContextClearRect(context: CGContextRef, rect: CGRect);
-    fn CGPreflightScreenCaptureAccess() -> bool;
-    fn CGRequestScreenCaptureAccess() -> bool;
     /// Bật lại event tap sau khi macOS tự ngắt nó (callback chậm quá thời gian cho phép).
     fn CGEventTapEnable(tap: *mut std::ffi::c_void, enable: bool);
 }
@@ -189,21 +187,18 @@ static SOUND_VOLUME_BITS: AtomicU32 = AtomicU32::new(0.45f32.to_bits());
 
 // ---------- Hiệu ứng ----------
 
-/// Hiệu ứng khi click: pháo hoa, thấu kính nước, hoặc tắt hẳn (chọn một)
+/// Hiệu ứng khi click: pháo hoa, sóng nước, hoặc tắt hẳn (chọn một)
 const CLICK_FIREWORKS: u8 = 0;
+/// Sóng nước lan ra từ điểm click (Core Graphics, không cần Screen Recording)
+const CLICK_RIPPLE: u8 = 1;
 const CLICK_OFF: u8 = 2;
-/// Giữ giá trị 3 như bản trước để `defaults` đã lưu không bị đổi nghĩa.
-const CLICK_METAL: u8 = 3;
-/// Thấu kính dùng frame sống của ScreenCaptureKit (video vẫn động trong kính)
-const CLICK_LIVE: u8 = 4;
 
 /// Các mục của popup "Click effects": (giá trị lưu, tên hiển thị).
-/// Giá trị giữ nguyên để không lệch với dữ liệu đã lưu (0 = fireworks, 2 = off,
-/// 3 = metal; 1 là "ripple" đã bỏ nên giờ rơi về fireworks).
-const CLICK_MENU: [(u8, &str); 4] = [
+/// Giá trị giữ nguyên để không lệch với dữ liệu đã lưu (0 = fireworks,
+/// 1 = water ripple, 2 = off). Hai hiệu ứng warp đã bỏ (3, 4) nay đọc về ripple.
+const CLICK_MENU: [(u8, &str); 3] = [
     (CLICK_FIREWORKS, "Fireworks"),
-    (CLICK_METAL, "Metal warp"),
-    (CLICK_LIVE, "Live warp (video)"),
+    (CLICK_RIPPLE, "Water ripple"),
     (CLICK_OFF, "Off"),
 ];
 static CLICK_EFFECT: AtomicU8 = AtomicU8::new(CLICK_FIREWORKS);
@@ -240,22 +235,11 @@ const MAX_MOUSE_SAMPLES: usize = 512;
 // ---------- Menu bar + panel settings ----------
 
 static SETTINGS_WINDOW: OnceLock<usize> = OnceLock::new();
-/// (window number, frame) của các cửa sổ overlay — dùng để chụp màn hình nằm dưới
-/// đúng cửa sổ overlay đang chứa điểm click. Dựng lại được khi màn hình thay đổi
-/// (sleep, logout/login, cắm/rút DP) nên không dùng `OnceLock`.
-static OVERLAY_WINDOWS: Mutex<Vec<(u32, CGRect)>> = Mutex::new(Vec::new());
 /// (view, offset_x, offset_y) của từng cửa sổ overlay đang sống.
 static VIEWS: Mutex<Vec<(usize, f64, f64)>> = Mutex::new(Vec::new());
 /// Chiều cao màn hình chính cho phép lật trục Y của CGEvent; đổi khi cách sắp xếp
 /// màn hình thay đổi nên lưu ở dạng cập nhật được thay vì biến capture.
 static SCREEN_HEIGHT: AtomicU64 = AtomicU64::new(0.0f64.to_bits());
-
-pub(crate) fn overlay_windows() -> Vec<(u32, CGRect)> {
-    match OVERLAY_WINDOWS.lock() {
-        Ok(guard) => guard.clone(),
-        Err(poisoned) => poisoned.into_inner().clone(),
-    }
-}
 
 fn views() -> Vec<(usize, f64, f64)> {
     match VIEWS.lock() {
@@ -378,9 +362,10 @@ fn load_effect_preferences() {
         if click != nil {
             let value: i64 = msg_send![defaults, integerForKey: click_key];
             let effect = match value {
+                1 => CLICK_RIPPLE,
                 2 => CLICK_OFF,
-                3 => CLICK_METAL,
-                4 => CLICK_LIVE,
+                // 3/4 là hai hiệu ứng warp đã bỏ: người dùng cũ vẫn nhận sóng nước
+                3 | 4 => CLICK_RIPPLE,
                 _ => CLICK_FIREWORKS,
             };
             CLICK_EFFECT.store(effect, Ordering::Relaxed);
@@ -1226,20 +1211,6 @@ fn get_scene() -> &'static Mutex<Scene> {
     })
 }
 
-fn screen_capture_granted() -> bool {
-    unsafe { CGPreflightScreenCaptureAccess() }
-}
-
-fn request_screen_capture_access() {
-    unsafe {
-        let _ = CGRequestScreenCaptureAccess();
-    }
-    eprintln!(
-        "Hiệu ứng cần quyền Screen Recording để phản chiếu hình phía sau:\n  \
-         System Settings > Privacy & Security > Screen Recording > bật Mac Fireworks, rồi mở lại app."
-    );
-}
-
 struct TrailPoint {
     x: f64,
     y: f64,
@@ -1447,7 +1418,7 @@ fn update_dirty_bounds(scene: &mut Scene) {
     for particle in scene.particles.iter() {
         include(particle.x, particle.y, particle.size * 4.4 + 6.0);
     }
-    // Vùng của các hiệu ứng click (sóng nước, warp, hybrid, ...)
+    // Vùng của hiệu ứng click (sóng nước)
     if let Some((x0, y0, x1, y1)) = click::bounds() {
         let cx = (x0 + x1) / 2.0;
         let cy = (y0 + y1) / 2.0;
@@ -1963,7 +1934,7 @@ fn tick() {
         p.life > 0.0
     });
 
-    // Tuổi của các hiệu ứng click (sóng nước, warp, bong bóng kính, hybrid)
+    // Tuổi của hiệu ứng click (sóng nước)
     click::update(dt);
 
     if !neon_on() {
@@ -2243,7 +2214,7 @@ extern "C" fn draw_rect(this: &Object, _sel: Sel, dirty_rect: NSRect) {
             fill_oval(x, y, core * 0.85, hot_r, hot_g, hot_b, alpha * 0.95);
         }
 
-        // Hiệu ứng click (thấu kính nước) tự vẽ phần Core Graphics
+        // Hiệu ứng click (sóng nước) tự vẽ bằng Core Graphics
         click::draw(&click::Frame { offset_x, offset_y });
 
         // Dải sáng neon bám theo con trỏ
@@ -2334,12 +2305,8 @@ fn rebuild_overlays(view_class: *const Class) {
         if let Ok(mut guard) = VIEWS.lock() {
             guard.clear();
         }
-        if let Ok(mut guard) = OVERLAY_WINDOWS.lock() {
-            guard.clear();
-        }
 
         let mut new_views: Vec<(usize, f64, f64)> = Vec::new();
-        let mut new_windows: Vec<(u32, CGRect)> = Vec::new();
         let screens: id = msg_send![class!(NSScreen), screens];
         let screen_count: usize = msg_send![screens, count];
         for index in 0..screen_count {
@@ -2369,7 +2336,7 @@ fn rebuild_overlays(view_class: *const Class) {
             // Đây là cửa sổ phủ kín màn hình nằm trên cùng, nên nếu để mặc định
             // (`NSWindowSharingReadOnly`) thì chế độ "chụp cửa sổ" (⌘⇧4 rồi Space)
             // sẽ chọn đúng overlay trong suốt này thay cho cửa sổ bên dưới và ảnh
-            // nhận được chỉ có phần thấu kính. Ẩn khỏi capture thì WindowServer
+            // nhận được chỉ có phần hiệu ứng. Ẩn khỏi capture thì WindowServer
             // bỏ qua nó và chụp đúng cửa sổ mà người dùng chỉ vào.
             let _: () = msg_send![window, setSharingType: 0usize];
             // Không để AppKit làm hiệu ứng mờ dần khi ẩn/hiện: cửa sổ sẽ còn nằm
@@ -2390,24 +2357,14 @@ fn rebuild_overlays(view_class: *const Class) {
             }
             new_views.push((view as usize, frame.origin.x, frame.origin.y));
 
-            let window_frame = CGRect::new(
-                &CGPoint::new(frame.origin.x, frame.origin.y),
-                &CGSize::new(frame.size.width, frame.size.height),
-            );
-            let number: i64 = msg_send![window, windowNumber];
-            new_windows.push((number as u32, window_frame));
         }
         if let Ok(mut guard) = VIEWS.lock() {
             *guard = new_views;
         }
-        if let Ok(mut guard) = OVERLAY_WINDOWS.lock() {
-            *guard = new_windows;
-        }
-        // Dọn pixel còn lại trên overlay mới và bỏ frame sống của phiên trước
+        // Dọn pixel còn lại trên overlay mới
         if let Ok(mut scene) = get_scene().lock() {
             scene.full_refresh = true;
         }
-        click::live::reset();
     }
 }
 
@@ -2696,11 +2653,6 @@ fn main() {
         load_skin_preference();
         preload_sound_kind();
 
-        // Sóng nước thật cần chụp màn hình để bẻ cong ảnh phía sau
-        if matches!(click_effect(), CLICK_METAL | CLICK_LIVE) && !screen_capture_granted() {
-            request_screen_capture_access();
-        }
-
         // Quả pháo chào ngay khi mở app (chỉ khi đang chọn hiệu ứng pháo hoa)
         if click_effect() == CLICK_FIREWORKS {
             spawn_firework(
@@ -2820,38 +2772,19 @@ fn main() {
             }
             tick();
 
-            let (dirty, idle, warp_only) = match get_scene().lock() {
-                Ok(scene) => (
-                    scene.dirty_bounds,
-                    scene.idle_secs > 0.12,
-                    // Chỉ còn thấu kính warp đang động: không hạt, không dải neon
-                    scene.particles.is_empty()
-                        && scene.trail.is_empty()
-                        && click::metal::animating(),
-                ),
+            let (dirty, idle) = match get_scene().lock() {
+                Ok(scene) => (scene.dirty_bounds, scene.idle_secs > 0.12),
                 Err(poisoned) => {
                     let scene = poisoned.into_inner();
-                    (
-                        scene.dirty_bounds,
-                        scene.idle_secs > 0.12,
-                        scene.particles.is_empty()
-                            && scene.trail.is_empty()
-                            && click::metal::animating(),
-                    )
+                    (scene.dirty_bounds, scene.idle_secs > 0.12)
                 }
             };
 
-            // Chỉ có thấu kính warp: ảnh warp chỉ dựng lại 18 fps
-            // (`warp::RENDER_INTERVAL`) nên vẽ lại overlay ~20 fps là đủ liền mạch.
-            static WARP_PARITY: AtomicUsize = AtomicUsize::new(0);
-            // Chuột đứng yên thì chỉ cần 30 fps cho các đốm lấp lánh -> nhẹ CPU
+            // Chuột đứng yên thì chỉ cần 30 fps cho các đốm lấp lánh -> nhẹ CPU.
+            // Sóng nước đang lan thì vẫn vẽ đủ frame cho mượt.
             static PARITY: AtomicUsize = AtomicUsize::new(0);
-            let skip_frame = if warp_only {
-                // Timer chạy ~62,5 fps: vẽ 1 trong 3 frame -> ~20,8 fps
-                WARP_PARITY.fetch_add(1, Ordering::Relaxed) % 3 != 0
-            } else {
-                idle && PARITY.fetch_add(1, Ordering::Relaxed) % 2 == 1
-            };
+            let skip_frame =
+                idle && !click::animating() && PARITY.fetch_add(1, Ordering::Relaxed) % 2 == 1;
             if skip_frame {
                 return;
             }
