@@ -93,6 +93,22 @@ Cài tay trên máy mình thì không cần secrets: `./package.sh` tự dò ch�
 keychain (hoặc nhận `CODESIGN_IDENTITY`) và ký bằng chứng chỉ đó. Khi đổi chứng chỉ
 (hoặc ký ad-hoc) thì phải cấp lại quyền trong System Settings → Privacy & Security.
 
+### Mở bản unsigned (ad-hoc) vừa tải về
+
+Bản phát hành bằng `allow_adhoc` bị Gatekeeper chặn ở lần mở đầu tiên với hộp thoại
+*“MacFireworks.app” Not Opened — Apple could not verify “MacFireworks.app” is free of
+malware*. Đây là hành vi bình thường của app chưa notarize, không phải app hỏng.
+
+- Mở bằng chuột phải vào `MacFireworks.app` → **Open** → **Open**, hoặc vào
+  System Settings → Privacy & Security → **Open Anyway**.
+- Hoặc bỏ cờ cách ly trước khi mở:
+  `xattr -dr com.apple.quarantine /Applications/MacFireworks.app`
+  (với file tải về: `xattr -d com.apple.quarantine ~/Downloads/MacFireworks-*-arm64.dmg`).
+
+Sau đó macOS sẽ hỏi lại Accessibility / Input Monitoring vì chữ ký ad-hoc đổi theo từng
+build. Muốn không gặp lại: dùng bản ký Developer ID + notarize, hoặc tự build bằng
+`./package.sh` (app tự build không bị gắn cờ cách ly, không bị Gatekeeper chặn).
+
 ### Tự kiểm tra bản mới
 
 - Bấm icon ✦ trên menu bar để mở menu: *Settings…*, *Check for updates automatically*

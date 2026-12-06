@@ -74,10 +74,18 @@ fn print_permission_hint(accessibility: bool, listen_event: bool) {
     let pane = permission_pane_name(major);
     let mark = |ok: bool| if ok { "đã cấp" } else { "CHƯA cấp" };
 
-    // Tap toàn hệ thống bị kiểm tra bởi 2 service TCC khác nhau, thiếu một là im lặng
-    eprintln!("Thiếu quyền nên click chưa được theo dõi:");
-    eprintln!("  • {pane}: {}", mark(accessibility));
-    eprintln!("  • Input Monitoring: {}", mark(listen_event));
+    // Hai quyền cho hai tap khác nhau: Accessibility cho tap chuột (hiệu ứng + tiếng),
+    // Input Monitoring cho tap bàn phím (ẩn overlay khi ⌘⇧3/4/5). Thiếu quyền này không
+    // được kéo theo quyền kia.
+    eprintln!("Thiếu quyền cho event tap:");
+    eprintln!(
+        "  • {pane}: {} — cần cho click effect, neon trail và tiếng",
+        mark(accessibility)
+    );
+    eprintln!(
+        "  • Input Monitoring: {} — chỉ cần cho tap bàn phím (⌘⇧3/4/5, Esc)",
+        mark(listen_event)
+    );
     eprintln!("Mở System Settings → Privacy & Security, bật \"Mac Fireworks\" ở cả hai mục {pane} và Input Monitoring.");
     eprintln!("  • Nếu đã bật mà vẫn không ăn: chọn nó, bấm \"-\" để xoá, rồi \"+\" thêm lại /Applications/MacFireworks.app");
     eprintln!("    (mỗi lần build lại, chữ ký ad-hoc đổi nên quyền cũ hết hiệu lực — TCC báo \"Failed to match code requirement\").");
@@ -85,25 +93,28 @@ fn print_permission_hint(accessibility: bool, listen_event: bool) {
     eprintln!("Reset nhanh: tccutil reset Accessibility com.macfireworks.app && tccutil reset ListenEvent com.macfireworks.app");
     eprintln!("Sau khi bật: mở lại app (tap chỉ được tạo lúc khởi động).");
 
-    // macOS 27 đổi tên pane nên deep-link cũ không còn trỏ đúng chỗ.
+    // macOS 27 đổi tên pane nên deep-link cũ không còn trỏ đúng chỗ. Chỉ mở pane
+    // của quyền đang thiếu: thiếu Input Monitoring thì mở thẳng trang đó.
     let url = if major >= 27 {
         "x-apple.systempreferences:com.apple.preference.security"
-    } else {
+    } else if !accessibility {
         "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+    } else {
+        "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
     };
     let _ = std::process::Command::new("open").arg(url).spawn();
 }
 
-/// Quyền cần cho event tap toàn hệ thống:
-///   • Accessibility / "Device Control and Data Access" (post event access)
-///   • Input Monitoring (listen event access) — WindowServer kiểm tra khi tạo tap
+/// Quyền cho event tap, kiểm tra riêng vì hai tap cần hai quyền khác nhau:
+///   • Accessibility / "Device Control and Data Access" — tap chuột (hiệu ứng + tiếng)
+///   • Input Monitoring (listen event access) — tap bàn phím (⌘⇧3/4/5, Esc)
 /// Nếu thiếu, nhờ macOS hiện hộp thoại xin quyền để app xuất hiện trong danh sách.
-fn accessibility_granted() -> bool {
+fn check_permissions() -> (bool, bool) {
     let accessibility = unsafe { AXIsProcessTrusted() };
     let listen_event = unsafe { CGPreflightListenEventAccess() };
 
     if accessibility && listen_event {
-        return true;
+        return (true, true);
     }
 
     if !accessibility {
@@ -114,7 +125,7 @@ fn accessibility_granted() -> bool {
     }
 
     print_permission_hint(accessibility, listen_event);
-    false
+    (accessibility, listen_event)
 }
 
 // ---------- Âm thanh khi click ----------
@@ -2763,7 +2774,9 @@ fn main() {
         return;
     }
 
-    let trusted = accessibility_granted();
+    // Accessibility quyết định tap chuột (click effect + tiếng); Input Monitoring chỉ
+    // quyết định tap bàn phím, nên thiếu nó không được làm tắt hiệu ứng.
+    let (accessibility, input_monitoring) = check_permissions();
 
     unsafe {
         let _pool = NSAutoreleasePool::new(nil);
@@ -2808,7 +2821,7 @@ fn main() {
         // Kiểm tra bản mới sau khi UI đã ổn định (và định kỳ sau đó)
         update::spawn_auto_check();
 
-        if trusted {
+        if accessibility {
         thread::spawn(move || {
             let tap = CGEventTap::new(
                 CGEventTapLocation::HID,
@@ -2891,9 +2904,19 @@ fn main() {
                 }
             }
         });
-        spawn_key_tap();
         } else {
-            eprintln!("Đang chạy chế độ chỉ hiển thị pháo hoa, click chưa được theo dõi.");
+            eprintln!(
+                "Không có {}: chỉ hiển thị pháo hoa, click chưa được theo dõi.",
+                permission_pane_name(os_major_version())
+            );
+        }
+
+        // Tap bàn phím chỉ cần Input Monitoring. Thiếu nó thì việc ẩn overlay khi
+        // ⌘⇧4/⌘⇧5 chậm hơn (nhịp dò 100 ms), hiệu ứng click vẫn chạy bình thường.
+        if input_monitoring {
+            spawn_key_tap();
+        } else {
+            eprintln!("Không có Input Monitoring: bỏ tap bàn phím, chỉ mất phím tắt ẩn overlay.");
         }
 
         let timer_block = block::ConcreteBlock::new(move |_timer: id| {

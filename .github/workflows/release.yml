@@ -283,9 +283,11 @@ jobs:
             {
               echo "$START"
               echo "> [!WARNING]"
-              echo "> Bản dựng **unsigned (ad-hoc)**: cài tay hoặc cập nhật từ bản trước sẽ mất quyền"
-              echo "> Accessibility / Input Monitoring cho tới khi cấp lại. App không tự cập nhật lên bản này"
-              echo "> vì đây là prerelease."
+              echo "> Bản dựng **unsigned (ad-hoc)**: macOS chặn lần mở đầu tiên (\"Apple could not verify …\")."
+              echo "> Mở bằng chuột phải → Open, hoặc System Settings → Privacy & Security → Open Anyway,"
+              echo '> hoặc `xattr -dr com.apple.quarantine /Applications/MacFireworks.app`.'
+              echo "> Cài tay hoặc cập nhật từ bản trước sẽ mất quyền Accessibility / Input Monitoring cho tới khi cấp lại."
+              echo "> App không tự cập nhật lên bản này vì đây là prerelease."
               echo "$END"
               cat "$NOTES.clean"
             } > "$NOTES.new"
