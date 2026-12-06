@@ -47,7 +47,9 @@ jobs:
       APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
       MACOS_NOTARY_PASSWORD: ${{ secrets.MACOS_NOTARY_PASSWORD }}
     steps:
-      - uses: actions/checkout@v4
+      # Toàn bộ action dưới đây phải là bản chạy Node 24 (Node 20 đã bị GitHub deprecate):
+      # checkout v5+, upload-artifact v7+, download-artifact v8+, action-gh-release v3+.
+      - uses: actions/checkout@v7
 
       - name: Kiểm tra tag khớp version trong Cargo.toml
         run: |
@@ -94,7 +96,7 @@ jobs:
       - name: Đóng gói .dmg + .zip
         run: ./package.sh --target "$TARGET" --package-only --dmg --zip
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: macos-${{ matrix.arch }}
           path: |
@@ -107,13 +109,13 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
 
       - name: Tạo release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ github.event.inputs.tag || github.ref_name }}
           name: ${{ github.event.inputs.tag || github.ref_name }}
