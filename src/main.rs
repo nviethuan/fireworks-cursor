@@ -32,6 +32,7 @@ use std::thread;
 use std::time::Instant;
 
 mod click;
+mod update;
 
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
@@ -214,6 +215,8 @@ const SKIN_BAT: u8 = 3;
 const SKIN_NORTHERN_LIGHTS: u8 = 4;
 
 static SKIN: AtomicU8 = AtomicU8::new(SKIN_CLASSIC);
+/// Đốm sáng nhấp nháy ngay tại con trỏ (đầu dải neon) — bật/tắt được trong settings
+static CURSOR_DOT: AtomicBool = AtomicBool::new(true);
 /// Con trỏ có đang được hiển thị không (video fullscreen sẽ ẩn con trỏ)
 static CURSOR_VISIBLE: AtomicBool = AtomicBool::new(true);
 /// Hiệu ứng đang bị ẩn (con trỏ ẩn, hoặc chuột im quá lâu nên macOS đã tự ẩn con trỏ)
@@ -318,6 +321,7 @@ static SOUND_POPUP: OnceLock<usize> = OnceLock::new();
 static SOUND_CHECKBOX: OnceLock<usize> = OnceLock::new();
 static SKIN_LABEL: OnceLock<usize> = OnceLock::new();
 static SKIN_POPUP: OnceLock<usize> = OnceLock::new();
+static CURSOR_DOT_BOX: OnceLock<usize> = OnceLock::new();
 
 pub(crate) fn nsstring(s: &str) -> id {
     unsafe { NSString::alloc(nil).init_str(s) }
@@ -454,6 +458,22 @@ fn load_sound_kind_preference() {
 
 fn sound_index() -> i64 {
     SOUND_KIND.load(Ordering::Relaxed) as i64
+}
+
+fn cursor_dot_on() -> bool {
+    CURSOR_DOT.load(Ordering::Relaxed)
+}
+
+fn load_cursor_dot_preference() {
+    unsafe {
+        let defaults: id = msg_send![class!(NSUserDefaults), standardUserDefaults];
+        let key = nsstring("CursorDot");
+        let stored: id = msg_send![defaults, objectForKey: key];
+        if stored != nil {
+            let enabled: bool = msg_send![defaults, boolForKey: key];
+            CURSOR_DOT.store(enabled, Ordering::Relaxed);
+        }
+    }
 }
 
 fn skin_index() -> i64 {
@@ -838,6 +858,10 @@ extern "C" fn toggle_neon(_this: &Object, _sel: Sel, sender: id) {
         if let Some(popup) = SKIN_POPUP.get() {
             let _: () = msg_send![*popup as id, setHidden: hidden];
         }
+        // Đốm ở con trỏ cũng chỉ có khi neon trail đang bật
+        if let Some(dot) = CURSOR_DOT_BOX.get() {
+            let _: () = msg_send![*dot as id, setHidden: hidden];
+        }
 
         // Tắt neon thì xoá dải sáng (và đốm lấp lánh của neon) ngay
         if let Ok(mut scene) = get_scene().lock() {
@@ -870,6 +894,23 @@ extern "C" fn change_sound(_this: &Object, _sel: Sel, sender: id) {
     }
 }
 
+extern "C" fn toggle_cursor_dot(_this: &Object, _sel: Sel, sender: id) {
+    unsafe {
+        let state: i64 = msg_send![sender, state];
+        let enabled = state != 0;
+        CURSOR_DOT.store(enabled, Ordering::Relaxed);
+
+        // Tắt đốm thì phải vẽ lại toàn bộ, nếu không quầng sáng cũ nằm lại trên overlay
+        if let Ok(mut scene) = get_scene().lock() {
+            scene.full_refresh = true;
+        }
+
+        let defaults: id = msg_send![class!(NSUserDefaults), standardUserDefaults];
+        let key = nsstring("CursorDot");
+        let _: () = msg_send![defaults, setBool: enabled forKey: key];
+    }
+}
+
 extern "C" fn change_skin(_this: &Object, _sel: Sel, sender: id) {
     unsafe {
         let index: i64 = msg_send![sender, indexOfSelectedItem];
@@ -891,6 +932,17 @@ extern "C" fn change_skin(_this: &Object, _sel: Sel, sender: id) {
         let defaults: id = msg_send![class!(NSUserDefaults), standardUserDefaults];
         let key = nsstring("Skin");
         let _: () = msg_send![defaults, setInteger: skin as i64 forKey: key];
+    }
+}
+
+extern "C" fn check_updates(_this: &Object, _sel: Sel, _sender: id) {
+    update::manual_check();
+}
+
+extern "C" fn toggle_auto_update(_this: &Object, _sel: Sel, sender: id) {
+    unsafe {
+        let state: i64 = msg_send![sender, state];
+        update::set_auto_check(state != 0);
     }
 }
 
@@ -932,6 +984,18 @@ fn register_controller_class() -> *const Class {
             change_skin as extern "C" fn(&Object, Sel, id),
         );
         decl.add_method(
+            sel!(toggleCursorDot:),
+            toggle_cursor_dot as extern "C" fn(&Object, Sel, id),
+        );
+        decl.add_method(
+            sel!(checkUpdates:),
+            check_updates as extern "C" fn(&Object, Sel, id),
+        );
+        decl.add_method(
+            sel!(toggleAutoUpdate:),
+            toggle_auto_update as extern "C" fn(&Object, Sel, id),
+        );
+        decl.add_method(
             sel!(quitApp:),
             quit_app as extern "C" fn(&Object, Sel, id),
         );
@@ -940,7 +1004,7 @@ fn register_controller_class() -> *const Class {
 }
 
 unsafe fn build_settings_window(controller: id) -> id {
-    let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(320.0, 346.0));
+    let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(320.0, 456.0));
     let window = NSWindow::alloc(nil).initWithContentRect_styleMask_backing_defer_(
         frame,
         NSWindowStyleMask::NSTitledWindowMask | NSWindowStyleMask::NSClosableWindowMask,
@@ -956,8 +1020,37 @@ unsafe fn build_settings_window(controller: id) -> id {
     let title: id = msg_send![class!(NSTextField), labelWithString: nsstring("Mac Fireworks")];
     let font: id = msg_send![class!(NSFont), boldSystemFontOfSize: 13.0f64];
     let _: () = msg_send![title, setFont: font];
-    let _: () = msg_send![title, setFrame: NSRect::new(NSPoint::new(20.0, 300.0), NSSize::new(280.0, 20.0))];
+    let _: () = msg_send![title, setFrame: NSRect::new(NSPoint::new(20.0, 428.0), NSSize::new(280.0, 20.0))];
     let _: () = msg_send![content, addSubview: title];
+
+    // ================= Version + cập nhật =================
+    let version: id = msg_send![class!(NSTextField), labelWithString: nsstring(&update::version_label())];
+    let version_font: id = msg_send![class!(NSFont), systemFontOfSize: 11.0f64];
+    let _: () = msg_send![version, setFont: version_font];
+    let muted: id = msg_send![class!(NSColor), secondaryLabelColor];
+    let _: () = msg_send![version, setTextColor: muted];
+    let _: () = msg_send![version, setFrame: NSRect::new(NSPoint::new(20.0, 406.0), NSSize::new(280.0, 14.0))];
+    let _: () = msg_send![content, addSubview: version];
+
+    let auto_check: id = msg_send![
+        class!(NSButton),
+        checkboxWithTitle: nsstring("Check for updates automatically")
+        target: controller
+        action: sel!(toggleAutoUpdate:)
+    ];
+    let auto_state: i64 = if update::auto_check_enabled() { 1 } else { 0 };
+    let _: () = msg_send![auto_check, setState: auto_state];
+    let _: () = msg_send![auto_check, setFrame: NSRect::new(NSPoint::new(20.0, 378.0), NSSize::new(280.0, 22.0))];
+    let _: () = msg_send![content, addSubview: auto_check];
+
+    let check_button: id = msg_send![
+        class!(NSButton),
+        buttonWithTitle: nsstring("Check for updates")
+        target: controller
+        action: sel!(checkUpdates:)
+    ];
+    let _: () = msg_send![check_button, setFrame: NSRect::new(NSPoint::new(20.0, 344.0), NSSize::new(170.0, 28.0))];
+    let _: () = msg_send![content, addSubview: check_button];
 
     // ================= Neon trail =================
     let neon_box: id = msg_send![
@@ -968,18 +1061,18 @@ unsafe fn build_settings_window(controller: id) -> id {
     ];
     let state: i64 = if neon_on() { 1 } else { 0 };
     let _: () = msg_send![neon_box, setState: state];
-    let _: () = msg_send![neon_box, setFrame: NSRect::new(NSPoint::new(20.0, 268.0), NSSize::new(280.0, 22.0))];
+    let _: () = msg_send![neon_box, setFrame: NSRect::new(NSPoint::new(20.0, 294.0), NSSize::new(280.0, 22.0))];
     let _: () = msg_send![content, addSubview: neon_box];
 
     // Skin phụ thuộc neon: ngay dưới, thụt vào
     let skin_label: id = msg_send![class!(NSTextField), labelWithString: nsstring("Skin")];
-    let _: () = msg_send![skin_label, setFrame: NSRect::new(NSPoint::new(36.0, 240.0), NSSize::new(60.0, 18.0))];
+    let _: () = msg_send![skin_label, setFrame: NSRect::new(NSPoint::new(36.0, 266.0), NSSize::new(60.0, 18.0))];
     let _: () = msg_send![content, addSubview: skin_label];
 
     let skin_popup: id = msg_send![class!(NSPopUpButton), alloc];
     let skin_popup: id = msg_send![
         skin_popup,
-        initWithFrame: NSRect::new(NSPoint::new(100.0, 234.0), NSSize::new(200.0, 26.0))
+        initWithFrame: NSRect::new(NSPoint::new(100.0, 260.0), NSSize::new(200.0, 26.0))
         pullsDown: NO
     ];
     let _: () = msg_send![skin_popup, addItemWithTitle: nsstring("Classic")];
@@ -992,10 +1085,24 @@ unsafe fn build_settings_window(controller: id) -> id {
     let _: () = msg_send![skin_popup, setAction: sel!(changeSkin:)];
     let _: () = msg_send![content, addSubview: skin_popup];
 
-    // Skin chỉ hiện khi neon trail đang bật
+    // Đốm sáng ngay tại con trỏ (đầu dải neon): thụt vào như các tuỳ chọn con của neon
+    let cursor_dot: id = msg_send![
+        class!(NSButton),
+        checkboxWithTitle: nsstring("Dot at cursor")
+        target: controller
+        action: sel!(toggleCursorDot:)
+    ];
+    let dot_state: i64 = if cursor_dot_on() { 1 } else { 0 };
+    let _: () = msg_send![cursor_dot, setState: dot_state];
+    let _: () = msg_send![cursor_dot, setFrame: NSRect::new(NSPoint::new(36.0, 236.0), NSSize::new(244.0, 22.0))];
+    let _: () = msg_send![content, addSubview: cursor_dot];
+    let _ = CURSOR_DOT_BOX.set(cursor_dot as usize);
+
+    // Skin và đốm ở con trỏ chỉ hiện khi neon trail đang bật
     let hidden = if neon_on() { NO } else { YES };
     let _: () = msg_send![skin_label, setHidden: hidden];
     let _: () = msg_send![skin_popup, setHidden: hidden];
+    let _: () = msg_send![cursor_dot, setHidden: hidden];
     let _ = SKIN_LABEL.set(skin_label as usize);
     let _ = SKIN_POPUP.set(skin_popup as usize);
 
@@ -1581,24 +1688,26 @@ unsafe fn draw_pixel_trail(points: &[(f64, f64)]) {
         index += step;
     }
 
-    // Đầu dải: trái tim lớn ngay tại con trỏ
-    if let Some((x, y)) = points.last().copied() {
-        draw_pixel_heart(
-            &context,
-            (x / CELL).round() * CELL,
-            (y / CELL).round() * CELL,
-            3.6,
-            1.0,
-            0.98,
-            1.0,
-            0.95,
-        );
-        let (r, g, b) = pixel_love_color(1.0);
-        context.set_rgb_fill_color(r, g, b, 0.10);
-        context.fill_ellipse_in_rect(CGRect::new(
-            &CGPoint::new(x - 24.0, y - 24.0),
-            &CGSize::new(48.0, 48.0),
-        ));
+    // Đầu dải: trái tim lớn ngay tại con trỏ (tắt được trong settings)
+    if cursor_dot_on() {
+        if let Some((x, y)) = points.last().copied() {
+            draw_pixel_heart(
+                &context,
+                (x / CELL).round() * CELL,
+                (y / CELL).round() * CELL,
+                3.6,
+                1.0,
+                0.98,
+                1.0,
+                0.95,
+            );
+            let (r, g, b) = pixel_love_color(1.0);
+            context.set_rgb_fill_color(r, g, b, 0.10);
+            context.fill_ellipse_in_rect(CGRect::new(
+                &CGPoint::new(x - 24.0, y - 24.0),
+                &CGSize::new(48.0, 48.0),
+            ));
+        }
     }
 }
 
@@ -1698,13 +1807,15 @@ unsafe fn draw_brush_trail(points: &[(f64, f64)]) {
         0.55,
     );
 
-    // Đầu cọ: một chấm mực đậm ngay tại con trỏ
-    if let Some((hx, hy)) = points.last().copied() {
-        context.set_rgb_fill_color(0.04, 0.04, 0.05, 0.85);
-        context.fill_ellipse_in_rect(CGRect::new(
-            &CGPoint::new(hx - 3.2, hy - 3.2),
-            &CGSize::new(6.4, 6.4),
-        ));
+    // Đầu cọ: một chấm mực đậm ngay tại con trỏ (tắt được trong settings)
+    if cursor_dot_on() {
+        if let Some((hx, hy)) = points.last().copied() {
+            context.set_rgb_fill_color(0.04, 0.04, 0.05, 0.85);
+            context.fill_ellipse_in_rect(CGRect::new(
+                &CGPoint::new(hx - 3.2, hy - 3.2),
+                &CGSize::new(6.4, 6.4),
+            ));
+        }
     }
 
     // Mực bắn hai bên nét
@@ -2043,8 +2154,8 @@ fn tick() {
         scene.trail.drain(0..excess);
     }
 
-    // Đứng yên -> lấp lánh neon ngay tại con trỏ
-    if scene.idle_secs > 0.12 && scene.particles.len() < 500 {
+    // Đứng yên -> lấp lánh neon ngay tại con trỏ (cũng là "đốm ở con trỏ" nên tắt theo)
+    if cursor_dot_on() && scene.idle_secs > 0.12 && scene.particles.len() < 500 {
         let mut rng = rand::thread_rng();
         if rng.gen::<f64>() < 0.75 {
             let angle = rng.gen_range(0.0..TAU);
@@ -2254,13 +2365,15 @@ extern "C" fn draw_rect(this: &Object, _sel: Sel, dirty_rect: NSRect) {
                 fill_ribbon(&smooth, 20.0, r, g, b, 0.78);
                 fill_ribbon(&smooth, 8.0, 1.0, 1.0, 1.0, 0.55);
 
-                // Đầu dải sáng: quầng neon nhấp nháy tại con trỏ
-                if let Some((hx, hy)) = smooth.last().copied() {
-                    let pulse =
-                        0.55 + 0.45 * ((scene.hue_phase * TAU * 3.0).sin() * 0.5 + 0.5);
-                    fill_oval(hx, hy, 30.0, r, g, b, 0.05 * pulse);
-                    fill_oval(hx, hy, 15.0, r, g, b, 0.12 * pulse);
-                    fill_oval(hx, hy, 7.0, 1.0, 1.0, 1.0, 0.6 * pulse);
+                // Đầu dải sáng: quầng neon nhấp nháy tại con trỏ (tắt được trong settings)
+                if cursor_dot_on() {
+                    if let Some((hx, hy)) = smooth.last().copied() {
+                        let pulse =
+                            0.55 + 0.45 * ((scene.hue_phase * TAU * 3.0).sin() * 0.5 + 0.5);
+                        fill_oval(hx, hy, 30.0, r, g, b, 0.05 * pulse);
+                        fill_oval(hx, hy, 15.0, r, g, b, 0.12 * pulse);
+                        fill_oval(hx, hy, 7.0, 1.0, 1.0, 1.0, 0.6 * pulse);
+                    }
                 }
             }
         }
@@ -2625,6 +2738,15 @@ fn watch_screenshot_ui() {
 }
 
 fn main() {
+    // `--version` để kiểm tra bản đang chạy mà không cần quyền trợ năng
+    if std::env::args()
+        .skip(1)
+        .any(|arg| arg == "--version" || arg == "-V")
+    {
+        println!("Mac Fireworks {}", update::current_version());
+        return;
+    }
+
     let trusted = accessibility_granted();
 
     unsafe {
@@ -2651,6 +2773,7 @@ fn main() {
         load_sound_kind_preference();
         load_effect_preferences();
         load_skin_preference();
+        load_cursor_dot_preference();
         preload_sound_kind();
 
         // Quả pháo chào ngay khi mở app (chỉ khi đang chọn hiệu ứng pháo hoa)
@@ -2661,8 +2784,13 @@ fn main() {
             );
         }
         let controller: id = msg_send![register_controller_class(), new];
-        let _ = SETTINGS_WINDOW.set(build_settings_window(controller) as usize);
+        let settings_window = build_settings_window(controller);
+        let _ = SETTINGS_WINDOW.set(settings_window as usize);
+        update::set_settings_window(settings_window as usize);
         build_status_item(controller);
+
+        // Kiểm tra bản mới sau khi UI đã ổn định (và định kỳ sau đó)
+        update::spawn_auto_check();
 
         if trusted {
         thread::spawn(move || {
