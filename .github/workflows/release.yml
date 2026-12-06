@@ -40,6 +40,9 @@ jobs:
     env:
       TAG: ${{ github.event.inputs.tag || github.ref_name }}
       TARGET: ${{ matrix.target }}
+      # `package.sh` đọc CODESIGN_IDENTITY; thiếu biến này nó tự dò keychain và có thể
+      # rơi về ký ad-hoc -> mỗi lần cài tay lại mất quyền Accessibility / Input Monitoring.
+      CODESIGN_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
       MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
       MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
       MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
@@ -66,8 +69,31 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
+      # Không có secrets ký/notarize thì dừng ngay: bản ad-hoc cài tay sẽ làm mất
+      # quyền Accessibility / Input Monitoring trên máy người dùng (TCC so khớp theo
+      # yêu cầu chữ ký), nên thà không phát hành còn hơn phát hành bản ad-hoc.
+      - name: Kiểm tra secrets ký + notarize
+        run: |
+          missing=()
+          for name in MACOS_CERT_P12 MACOS_CERT_PASSWORD MACOS_SIGNING_IDENTITY \
+                      APPLE_ID APPLE_TEAM_ID MACOS_NOTARY_PASSWORD; do
+            if [[ -z "${!name:-}" ]]; then
+              missing+=("$name")
+            fi
+          done
+          if [[ ${#missing[@]} -gt 0 ]]; then
+            echo "::error::Thiếu secrets: ${missing[*]}. Bản phát hành bắt buộc ký Developer ID + notarize; workflow không phát hành app ad-hoc."
+            exit 1
+          fi
+          case "$MACOS_SIGNING_IDENTITY" in
+            "Developer ID Application: "*) ;;
+            *)
+              echo "::error::MACOS_SIGNING_IDENTITY phải có dạng 'Developer ID Application: Ten (TEAMID)', đang là '$MACOS_SIGNING_IDENTITY'"
+              exit 1
+              ;;
+          esac
+
       - name: Import chứng chỉ ký code
-        if: env.MACOS_CERT_P12 != ''
         run: |
           KEYCHAIN="$RUNNER_TEMP/build.keychain-db"
           CERT="$RUNNER_TEMP/cert.p12"
@@ -79,12 +105,25 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k actions "$KEYCHAIN" > /dev/null
           security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
           rm -f "$CERT"
+          security find-identity -v -p codesigning | grep -F "$MACOS_SIGNING_IDENTITY" > /dev/null \
+            || { echo "::error::Không thấy '$MACOS_SIGNING_IDENTITY' trong keychain sau khi import .p12."; exit 1; }
 
       - name: Build .app
         run: ./package.sh --target "$TARGET"
 
+      - name: Xác minh chữ ký Developer ID
+        run: |
+          INFO="$(codesign -dv --verbose=4 dist/MacFireworks.app 2>&1)"
+          echo "$INFO" | grep -Fq "Authority=Developer ID Application: " \
+            || { echo "::error::Bundle không được ký bằng Developer ID."; echo "$INFO"; exit 1; }
+          echo "$INFO" | grep -Fxq "Authority=$MACOS_SIGNING_IDENTITY" \
+            || { echo "::error::Bundle ký bằng chứng chỉ khác '$MACOS_SIGNING_IDENTITY'."; echo "$INFO"; exit 1; }
+          echo "$INFO" | grep -q 'flags=.*runtime' \
+            || { echo "::error::Thiếu hardened runtime (--options runtime) nên không notarize được."; exit 1; }
+          codesign --verify --strict --verbose=2 dist/MacFireworks.app
+          echo "Designated requirement: $(codesign -d -r- dist/MacFireworks.app 2>&1 | tail -n 1)"
+
       - name: Notarize .app
-        if: env.MACOS_NOTARY_PASSWORD != '' && env.APPLE_ID != ''
         run: |
           ditto -c -k --keepParent dist/MacFireworks.app "$RUNNER_TEMP/notarize.zip"
           xcrun notarytool submit "$RUNNER_TEMP/notarize.zip" \
@@ -92,6 +131,7 @@ jobs:
             --password "$MACOS_NOTARY_PASSWORD" --wait
           xcrun stapler staple dist/MacFireworks.app
           xcrun stapler validate dist/MacFireworks.app
+          spctl --assess --type exec --verbose=4 dist/MacFireworks.app
 
       - name: Đóng gói .dmg + .zip
         run: ./package.sh --target "$TARGET" --package-only --dmg --zip

@@ -203,7 +203,8 @@ const CLICK_MENU: [(u8, &str); 3] = [
     (CLICK_OFF, "Off"),
 ];
 static CLICK_EFFECT: AtomicU8 = AtomicU8::new(CLICK_FIREWORKS);
-/// Neon trail bật/tắt độc lập, có thể chạy cùng hiệu ứng click
+/// Dải neon bật/tắt độc lập với hiệu ứng click. Tắt = chọn skin "Off";
+/// bất biến: `NEON_ON == (SKIN != SKIN_OFF)`.
 static NEON_ON: AtomicBool = AtomicBool::new(false);
 
 // ---------- Skin của dải neon ----------
@@ -213,8 +214,21 @@ const SKIN_PIXEL_LOVE: u8 = 1;
 const SKIN_CALLIGRAPHY: u8 = 2;
 const SKIN_BAT: u8 = 3;
 const SKIN_NORTHERN_LIGHTS: u8 = 4;
+/// "Off" thay cho checkbox "Neon trail follows cursor" cũ: chọn nó là tắt dải neon
+const SKIN_OFF: u8 = 5;
 
-static SKIN: AtomicU8 = AtomicU8::new(SKIN_CLASSIC);
+/// Các mục của popup "Neon trail": (giá trị lưu, tên hiển thị). Giá trị của các skin
+/// giữ nguyên như bản cũ để dữ liệu đã lưu vẫn đúng; 5 là "Off" mới thêm.
+const SKIN_MENU: [(u8, &str); 6] = [
+    (SKIN_OFF, "Off"),
+    (SKIN_CLASSIC, "Classic"),
+    (SKIN_PIXEL_LOVE, "Pixel love"),
+    (SKIN_CALLIGRAPHY, "Calligraphy brush"),
+    (SKIN_BAT, "Bat blade"),
+    (SKIN_NORTHERN_LIGHTS, "Northern lights"),
+];
+
+static SKIN: AtomicU8 = AtomicU8::new(SKIN_OFF);
 /// Đốm sáng nhấp nháy ngay tại con trỏ (đầu dải neon) — bật/tắt được trong settings
 static CURSOR_DOT: AtomicBool = AtomicBool::new(true);
 /// Con trỏ có đang được hiển thị không (video fullscreen sẽ ẩn con trỏ)
@@ -319,8 +333,6 @@ static VOLUME_SLIDER: OnceLock<usize> = OnceLock::new();
 static SOUND_LABEL: OnceLock<usize> = OnceLock::new();
 static SOUND_POPUP: OnceLock<usize> = OnceLock::new();
 static SOUND_CHECKBOX: OnceLock<usize> = OnceLock::new();
-static SKIN_LABEL: OnceLock<usize> = OnceLock::new();
-static SKIN_POPUP: OnceLock<usize> = OnceLock::new();
 static CURSOR_DOT_BOX: OnceLock<usize> = OnceLock::new();
 
 pub(crate) fn nsstring(s: &str) -> id {
@@ -428,17 +440,29 @@ fn load_skin_preference() {
         let defaults: id = msg_send![class!(NSUserDefaults), standardUserDefaults];
         let key = nsstring("Skin");
         let stored: id = msg_send![defaults, objectForKey: key];
-        if stored != nil {
-            let value: i64 = msg_send![defaults, integerForKey: key];
-            let skin = match value {
+        let skin = if stored != nil {
+            match msg_send![defaults, integerForKey: key] {
                 1 => SKIN_PIXEL_LOVE,
                 2 => SKIN_CALLIGRAPHY,
                 3 => SKIN_BAT,
                 4 => SKIN_NORTHERN_LIGHTS,
+                5 => SKIN_OFF,
                 _ => SKIN_CLASSIC,
-            };
-            SKIN.store(skin, Ordering::Relaxed);
-        }
+            }
+        } else {
+            SKIN_CLASSIC
+        };
+
+        // Bản cũ bật/tắt dải neon bằng checkbox "Neon trail follows cursor"
+        // (key NeonEnabled); nay trạng thái đó nằm ở skin "Off". Không có key nào
+        // (cài mới) thì giữ mặc định cũ là tắt.
+        let neon_key = nsstring("NeonEnabled");
+        let neon_stored: id = msg_send![defaults, objectForKey: neon_key];
+        let neon = neon_stored != nil && msg_send![defaults, boolForKey: neon_key];
+        let skin = if neon { skin } else { SKIN_OFF };
+
+        SKIN.store(skin, Ordering::Relaxed);
+        NEON_ON.store(skin != SKIN_OFF, Ordering::Relaxed);
     }
 }
 
@@ -476,14 +500,13 @@ fn load_cursor_dot_preference() {
     }
 }
 
+/// Vị trí của skin đang dùng trong popup (xem `SKIN_MENU`).
 fn skin_index() -> i64 {
-    match SKIN.load(Ordering::Relaxed) {
-        SKIN_PIXEL_LOVE => 1,
-        SKIN_CALLIGRAPHY => 2,
-        SKIN_BAT => 3,
-        SKIN_NORTHERN_LIGHTS => 4,
-        _ => 0,
-    }
+    let current = SKIN.load(Ordering::Relaxed);
+    SKIN_MENU
+        .iter()
+        .position(|(value, _)| *value == current)
+        .unwrap_or(0) as i64
 }
 
 fn load_sound_preference() {
@@ -844,41 +867,6 @@ extern "C" fn change_click_effect(_this: &Object, _sel: Sel, sender: id) {
     }
 }
 
-extern "C" fn toggle_neon(_this: &Object, _sel: Sel, sender: id) {
-    unsafe {
-        let state: i64 = msg_send![sender, state];
-        let enabled = state != 0;
-        NEON_ON.store(enabled, Ordering::Relaxed);
-
-        // Skin chỉ có ý nghĩa với neon trail -> chỉ hiện ô chọn skin khi neon bật
-        let hidden = if enabled { NO } else { YES };
-        if let Some(label) = SKIN_LABEL.get() {
-            let _: () = msg_send![*label as id, setHidden: hidden];
-        }
-        if let Some(popup) = SKIN_POPUP.get() {
-            let _: () = msg_send![*popup as id, setHidden: hidden];
-        }
-        // Đốm ở con trỏ cũng chỉ có khi neon trail đang bật
-        if let Some(dot) = CURSOR_DOT_BOX.get() {
-            let _: () = msg_send![*dot as id, setHidden: hidden];
-        }
-
-        // Tắt neon thì xoá dải sáng (và đốm lấp lánh của neon) ngay
-        if let Ok(mut scene) = get_scene().lock() {
-            scene.trail.clear();
-            scene.head_init = false;
-            scene.idle_secs = 0.0;
-            if !enabled {
-                update_dirty_bounds(&mut scene);
-            }
-        }
-
-        let defaults: id = msg_send![class!(NSUserDefaults), standardUserDefaults];
-        let key = nsstring("NeonEnabled");
-        let _: () = msg_send![defaults, setBool: enabled forKey: key];
-    }
-}
-
 extern "C" fn change_sound(_this: &Object, _sel: Sel, sender: id) {
     unsafe {
         let index: i64 = msg_send![sender, indexOfSelectedItem];
@@ -914,24 +902,34 @@ extern "C" fn toggle_cursor_dot(_this: &Object, _sel: Sel, sender: id) {
 extern "C" fn change_skin(_this: &Object, _sel: Sel, sender: id) {
     unsafe {
         let index: i64 = msg_send![sender, indexOfSelectedItem];
-        let skin = match index {
-            1 => SKIN_PIXEL_LOVE,
-            2 => SKIN_CALLIGRAPHY,
-            3 => SKIN_BAT,
-            4 => SKIN_NORTHERN_LIGHTS,
-            _ => SKIN_CLASSIC,
-        };
+        let skin = SKIN_MENU
+            .get(index.max(0) as usize)
+            .map(|(value, _)| *value)
+            .unwrap_or(SKIN_OFF);
+        let enabled = skin != SKIN_OFF;
         SKIN.store(skin, Ordering::Relaxed);
+        NEON_ON.store(enabled, Ordering::Relaxed);
 
-        // Đổi skin thì dọn trail để không lẫn hai kiểu vẽ
+        // Đốm ở con trỏ chỉ có khi dải neon đang bật
+        if let Some(dot) = CURSOR_DOT_BOX.get() {
+            let hidden = if enabled { NO } else { YES };
+            let _: () = msg_send![*dot as id, setHidden: hidden];
+        }
+
+        // Đổi skin (hoặc chọn Off) thì dọn trail để không lẫn hai kiểu vẽ
         if let Ok(mut scene) = get_scene().lock() {
             scene.trail.clear();
             scene.head_init = false;
+            scene.idle_secs = 0.0;
+            update_dirty_bounds(&mut scene);
         }
 
         let defaults: id = msg_send![class!(NSUserDefaults), standardUserDefaults];
         let key = nsstring("Skin");
         let _: () = msg_send![defaults, setInteger: skin as i64 forKey: key];
+        // Giữ NeonEnabled đồng bộ để bản cũ vẫn biết dải neon có bật không
+        let neon_key = nsstring("NeonEnabled");
+        let _: () = msg_send![defaults, setBool: enabled forKey: neon_key];
     }
 }
 
@@ -940,9 +938,12 @@ extern "C" fn check_updates(_this: &Object, _sel: Sel, _sender: id) {
 }
 
 extern "C" fn toggle_auto_update(_this: &Object, _sel: Sel, sender: id) {
+    // Menu item không tự đổi state như checkbox, nên lật theo giá trị đang lưu
+    let enabled = !update::auto_check_enabled();
+    update::set_auto_check(enabled);
     unsafe {
-        let state: i64 = msg_send![sender, state];
-        update::set_auto_check(state != 0);
+        let state: i64 = if enabled { 1 } else { 0 };
+        let _: () = msg_send![sender, setState: state];
     }
 }
 
@@ -970,10 +971,6 @@ fn register_controller_class() -> *const Class {
         decl.add_method(
             sel!(changeClickEffect:),
             change_click_effect as extern "C" fn(&Object, Sel, id),
-        );
-        decl.add_method(
-            sel!(toggleNeon:),
-            toggle_neon as extern "C" fn(&Object, Sel, id),
         );
         decl.add_method(
             sel!(changeSound:),
@@ -1004,7 +1001,7 @@ fn register_controller_class() -> *const Class {
 }
 
 unsafe fn build_settings_window(controller: id) -> id {
-    let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(320.0, 456.0));
+    let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(320.0, 376.0));
     let window = NSWindow::alloc(nil).initWithContentRect_styleMask_backing_defer_(
         frame,
         NSWindowStyleMask::NSTitledWindowMask | NSWindowStyleMask::NSClosableWindowMask,
@@ -1020,7 +1017,7 @@ unsafe fn build_settings_window(controller: id) -> id {
     let title: id = msg_send![class!(NSTextField), labelWithString: nsstring("Mac Fireworks")];
     let font: id = msg_send![class!(NSFont), boldSystemFontOfSize: 13.0f64];
     let _: () = msg_send![title, setFont: font];
-    let _: () = msg_send![title, setFrame: NSRect::new(NSPoint::new(20.0, 428.0), NSSize::new(280.0, 20.0))];
+    let _: () = msg_send![title, setFrame: NSRect::new(NSPoint::new(20.0, 348.0), NSSize::new(280.0, 20.0))];
     let _: () = msg_send![content, addSubview: title];
 
     // ================= Version + cập nhật =================
@@ -1029,57 +1026,23 @@ unsafe fn build_settings_window(controller: id) -> id {
     let _: () = msg_send![version, setFont: version_font];
     let muted: id = msg_send![class!(NSColor), secondaryLabelColor];
     let _: () = msg_send![version, setTextColor: muted];
-    let _: () = msg_send![version, setFrame: NSRect::new(NSPoint::new(20.0, 406.0), NSSize::new(280.0, 14.0))];
+    let _: () = msg_send![version, setFrame: NSRect::new(NSPoint::new(20.0, 328.0), NSSize::new(280.0, 14.0))];
     let _: () = msg_send![content, addSubview: version];
 
-    let auto_check: id = msg_send![
-        class!(NSButton),
-        checkboxWithTitle: nsstring("Check for updates automatically")
-        target: controller
-        action: sel!(toggleAutoUpdate:)
-    ];
-    let auto_state: i64 = if update::auto_check_enabled() { 1 } else { 0 };
-    let _: () = msg_send![auto_check, setState: auto_state];
-    let _: () = msg_send![auto_check, setFrame: NSRect::new(NSPoint::new(20.0, 378.0), NSSize::new(280.0, 22.0))];
-    let _: () = msg_send![content, addSubview: auto_check];
-
-    let check_button: id = msg_send![
-        class!(NSButton),
-        buttonWithTitle: nsstring("Check for updates")
-        target: controller
-        action: sel!(checkUpdates:)
-    ];
-    let _: () = msg_send![check_button, setFrame: NSRect::new(NSPoint::new(20.0, 344.0), NSSize::new(170.0, 28.0))];
-    let _: () = msg_send![content, addSubview: check_button];
-
-    // ================= Neon trail =================
-    let neon_box: id = msg_send![
-        class!(NSButton),
-        checkboxWithTitle: nsstring("Neon trail follows cursor")
-        target: controller
-        action: sel!(toggleNeon:)
-    ];
-    let state: i64 = if neon_on() { 1 } else { 0 };
-    let _: () = msg_send![neon_box, setState: state];
-    let _: () = msg_send![neon_box, setFrame: NSRect::new(NSPoint::new(20.0, 294.0), NSSize::new(280.0, 22.0))];
-    let _: () = msg_send![content, addSubview: neon_box];
-
-    // Skin phụ thuộc neon: ngay dưới, thụt vào
-    let skin_label: id = msg_send![class!(NSTextField), labelWithString: nsstring("Skin")];
-    let _: () = msg_send![skin_label, setFrame: NSRect::new(NSPoint::new(36.0, 266.0), NSSize::new(60.0, 18.0))];
+    // ================= Dải neon: chọn skin, "Off" là tắt =================
+    let skin_label: id = msg_send![class!(NSTextField), labelWithString: nsstring("Neon trail")];
+    let _: () = msg_send![skin_label, setFrame: NSRect::new(NSPoint::new(36.0, 294.0), NSSize::new(90.0, 18.0))];
     let _: () = msg_send![content, addSubview: skin_label];
 
     let skin_popup: id = msg_send![class!(NSPopUpButton), alloc];
     let skin_popup: id = msg_send![
         skin_popup,
-        initWithFrame: NSRect::new(NSPoint::new(100.0, 260.0), NSSize::new(200.0, 26.0))
+        initWithFrame: NSRect::new(NSPoint::new(130.0, 290.0), NSSize::new(170.0, 26.0))
         pullsDown: NO
     ];
-    let _: () = msg_send![skin_popup, addItemWithTitle: nsstring("Classic")];
-    let _: () = msg_send![skin_popup, addItemWithTitle: nsstring("Pixel love")];
-    let _: () = msg_send![skin_popup, addItemWithTitle: nsstring("Calligraphy brush")];
-    let _: () = msg_send![skin_popup, addItemWithTitle: nsstring("Bat blade")];
-    let _: () = msg_send![skin_popup, addItemWithTitle: nsstring("Northern lights")];
+    for (_, title) in SKIN_MENU.iter() {
+        let _: () = msg_send![skin_popup, addItemWithTitle: nsstring(title)];
+    }
     let _: () = msg_send![skin_popup, selectItemAtIndex: skin_index()];
     let _: () = msg_send![skin_popup, setTarget: controller];
     let _: () = msg_send![skin_popup, setAction: sel!(changeSkin:)];
@@ -1094,27 +1057,22 @@ unsafe fn build_settings_window(controller: id) -> id {
     ];
     let dot_state: i64 = if cursor_dot_on() { 1 } else { 0 };
     let _: () = msg_send![cursor_dot, setState: dot_state];
-    let _: () = msg_send![cursor_dot, setFrame: NSRect::new(NSPoint::new(36.0, 236.0), NSSize::new(244.0, 22.0))];
+    let _: () = msg_send![cursor_dot, setFrame: NSRect::new(NSPoint::new(36.0, 258.0), NSSize::new(244.0, 22.0))];
+    // Đốm ở con trỏ chỉ có khi dải neon đang bật
+    let hidden = if neon_on() { NO } else { YES };
+    let _: () = msg_send![cursor_dot, setHidden: hidden];
     let _: () = msg_send![content, addSubview: cursor_dot];
     let _ = CURSOR_DOT_BOX.set(cursor_dot as usize);
 
-    // Skin và đốm ở con trỏ chỉ hiện khi neon trail đang bật
-    let hidden = if neon_on() { NO } else { YES };
-    let _: () = msg_send![skin_label, setHidden: hidden];
-    let _: () = msg_send![skin_popup, setHidden: hidden];
-    let _: () = msg_send![cursor_dot, setHidden: hidden];
-    let _ = SKIN_LABEL.set(skin_label as usize);
-    let _ = SKIN_POPUP.set(skin_popup as usize);
-
     // ================= Click effects: pháo hoa hay sóng nước =================
     let click_label: id = msg_send![class!(NSTextField), labelWithString: nsstring("Click effects")];
-    let _: () = msg_send![click_label, setFrame: NSRect::new(NSPoint::new(36.0, 204.0), NSSize::new(90.0, 18.0))];
+    let _: () = msg_send![click_label, setFrame: NSRect::new(NSPoint::new(36.0, 226.0), NSSize::new(90.0, 18.0))];
     let _: () = msg_send![content, addSubview: click_label];
 
     let click_popup: id = msg_send![class!(NSPopUpButton), alloc];
     let click_popup: id = msg_send![
         click_popup,
-        initWithFrame: NSRect::new(NSPoint::new(130.0, 198.0), NSSize::new(170.0, 26.0))
+        initWithFrame: NSRect::new(NSPoint::new(130.0, 220.0), NSSize::new(170.0, 26.0))
         pullsDown: NO
     ];
     for (_, title) in CLICK_MENU.iter() {
@@ -1134,19 +1092,19 @@ unsafe fn build_settings_window(controller: id) -> id {
     ];
     let state: i64 = if sound_enabled() { 1 } else { 0 };
     let _: () = msg_send![checkbox, setState: state];
-    let _: () = msg_send![checkbox, setFrame: NSRect::new(NSPoint::new(20.0, 176.0), NSSize::new(280.0, 22.0))];
+    let _: () = msg_send![checkbox, setFrame: NSRect::new(NSPoint::new(20.0, 190.0), NSSize::new(280.0, 22.0))];
     let _: () = msg_send![content, addSubview: checkbox];
     let _ = SOUND_CHECKBOX.set(checkbox as usize);
 
     // Sound + Volume phụ thuộc "Play sound on click": thụt vào
     let sound_label: id = msg_send![class!(NSTextField), labelWithString: nsstring("Sound")];
-    let _: () = msg_send![sound_label, setFrame: NSRect::new(NSPoint::new(36.0, 148.0), NSSize::new(60.0, 18.0))];
+    let _: () = msg_send![sound_label, setFrame: NSRect::new(NSPoint::new(36.0, 162.0), NSSize::new(60.0, 18.0))];
     let _: () = msg_send![content, addSubview: sound_label];
 
     let sound_popup: id = msg_send![class!(NSPopUpButton), alloc];
     let sound_popup: id = msg_send![
         sound_popup,
-        initWithFrame: NSRect::new(NSPoint::new(100.0, 142.0), NSSize::new(200.0, 26.0))
+        initWithFrame: NSRect::new(NSPoint::new(100.0, 156.0), NSSize::new(200.0, 26.0))
         pullsDown: NO
     ];
     for label in SOUND_LABELS {
@@ -1160,7 +1118,7 @@ unsafe fn build_settings_window(controller: id) -> id {
     let _ = SOUND_POPUP.set(sound_popup as usize);
 
     let volume_label: id = msg_send![class!(NSTextField), labelWithString: nsstring("Volume")];
-    let _: () = msg_send![volume_label, setFrame: NSRect::new(NSPoint::new(36.0, 114.0), NSSize::new(120.0, 18.0))];
+    let _: () = msg_send![volume_label, setFrame: NSRect::new(NSPoint::new(36.0, 128.0), NSSize::new(120.0, 18.0))];
     let _: () = msg_send![content, addSubview: volume_label];
     let _ = VOLUME_TITLE.set(volume_label as usize);
 
@@ -1171,12 +1129,12 @@ unsafe fn build_settings_window(controller: id) -> id {
     let _: () = msg_send![percent, setAlignment: 2i64];
     let percent_color: id = msg_send![class!(NSColor), secondaryLabelColor];
     let _: () = msg_send![percent, setTextColor: percent_color];
-    let _: () = msg_send![percent, setFrame: NSRect::new(NSPoint::new(240.0, 114.0), NSSize::new(60.0, 18.0))];
+    let _: () = msg_send![percent, setFrame: NSRect::new(NSPoint::new(240.0, 128.0), NSSize::new(60.0, 18.0))];
     let _: () = msg_send![content, addSubview: percent];
     let _ = VOLUME_LABEL.set(percent as usize);
 
     let slider: id = msg_send![class!(NSSlider), alloc];
-    let slider: id = msg_send![slider, initWithFrame: NSRect::new(NSPoint::new(36.0, 88.0), NSSize::new(264.0, 24.0))];
+    let slider: id = msg_send![slider, initWithFrame: NSRect::new(NSPoint::new(36.0, 102.0), NSSize::new(264.0, 24.0))];
     let _: () = msg_send![slider, setMinValue: 0.0f64];
     let _: () = msg_send![slider, setMaxValue: 1.0f64];
     let _: () = msg_send![slider, setDoubleValue: sound_volume() as f64];
@@ -1191,7 +1149,7 @@ unsafe fn build_settings_window(controller: id) -> id {
 
     // ================= Chân cửa sổ =================
     let hint: id = msg_send![class!(NSTextField), labelWithString: nsstring("Both effects can be enabled at the same time.")];
-    let _: () = msg_send![hint, setFrame: NSRect::new(NSPoint::new(20.0, 56.0), NSSize::new(280.0, 18.0))];
+    let _: () = msg_send![hint, setFrame: NSRect::new(NSPoint::new(20.0, 70.0), NSSize::new(280.0, 18.0))];
     let color: id = msg_send![class!(NSColor), secondaryLabelColor];
     let _: () = msg_send![hint, setTextColor: color];
     let _: () = msg_send![content, addSubview: hint];
@@ -1202,7 +1160,7 @@ unsafe fn build_settings_window(controller: id) -> id {
         target: controller
         action: sel!(quitApp:)
     ];
-    let _: () = msg_send![quit, setFrame: NSRect::new(NSPoint::new(20.0, 20.0), NSSize::new(170.0, 30.0))];
+    let _: () = msg_send![quit, setFrame: NSRect::new(NSPoint::new(20.0, 28.0), NSSize::new(170.0, 30.0))];
     let _: () = msg_send![content, addSubview: quit];
 
     window as id
@@ -1226,10 +1184,68 @@ unsafe fn build_status_item(controller: id) {
         let _: () = msg_send![button, setTitle: nsstring("✦")];
     }
 
-    let _: () = msg_send![button, setTarget: controller];
-    let _: () = msg_send![button, setAction: sel!(openSettings:)];
+    // Bấm icon -> menu tuỳ chọn (settings, cập nhật, thoát)
+    let menu = build_status_menu(controller);
+    let _: () = msg_send![item, setMenu: menu];
     let _: () = msg_send![item, retain];
     let _ = STATUS_ITEM.set(item as usize);
+}
+
+/// Menu xổ ra khi bấm icon trên thanh menu: mở settings, cập nhật, thoát.
+unsafe fn build_status_menu(controller: id) -> id {
+    let menu: id = msg_send![class!(NSMenu), alloc];
+    let menu: id = msg_send![menu, initWithTitle: nsstring("Mac Fireworks")];
+
+    let open_item: id = msg_send![class!(NSMenuItem), alloc];
+    let open_item: id = msg_send![
+        open_item,
+        initWithTitle: nsstring("Settings…")
+        action: sel!(openSettings:)
+        keyEquivalent: nsstring(",")
+    ];
+    let _: () = msg_send![open_item, setTarget: controller];
+    let _: () = msg_send![menu, addItem: open_item];
+
+    let separator: id = msg_send![class!(NSMenuItem), separatorItem];
+    let _: () = msg_send![menu, addItem: separator];
+
+    // Tick "Check for updates automatically" (trước đây là checkbox trong settings)
+    let auto_item: id = msg_send![class!(NSMenuItem), alloc];
+    let auto_item: id = msg_send![
+        auto_item,
+        initWithTitle: nsstring("Check for updates automatically")
+        action: sel!(toggleAutoUpdate:)
+        keyEquivalent: nsstring("")
+    ];
+    let _: () = msg_send![auto_item, setTarget: controller];
+    let auto_state: i64 = if update::auto_check_enabled() { 1 } else { 0 };
+    let _: () = msg_send![auto_item, setState: auto_state];
+    let _: () = msg_send![menu, addItem: auto_item];
+
+    let check_item: id = msg_send![class!(NSMenuItem), alloc];
+    let check_item: id = msg_send![
+        check_item,
+        initWithTitle: nsstring("Check for updates…")
+        action: sel!(checkUpdates:)
+        keyEquivalent: nsstring("")
+    ];
+    let _: () = msg_send![check_item, setTarget: controller];
+    let _: () = msg_send![menu, addItem: check_item];
+
+    let separator: id = msg_send![class!(NSMenuItem), separatorItem];
+    let _: () = msg_send![menu, addItem: separator];
+
+    let quit_item: id = msg_send![class!(NSMenuItem), alloc];
+    let quit_item: id = msg_send![
+        quit_item,
+        initWithTitle: nsstring("Quit Mac Fireworks")
+        action: sel!(quitApp:)
+        keyEquivalent: nsstring("q")
+    ];
+    let _: () = msg_send![quit_item, setTarget: controller];
+    let _: () = msg_send![menu, addItem: quit_item];
+
+    menu
 }
 
 struct Particle {

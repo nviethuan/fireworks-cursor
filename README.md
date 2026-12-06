@@ -34,8 +34,9 @@ git tag v0.2.0
 git push origin v0.2.0
 ```
 
-Workflow `.github/workflows/release.yml` build cả hai kiến trúc trên runner macOS
-Apple Silicon (build chéo Intel) và tạo GitHub Release với 4 asset:
+Workflow `.github/workflows/release.yml` build mỗi kiến trúc trên runner native của
+nó (`macos-15` cho Apple Silicon, `macos-15-intel` cho Intel) và tạo GitHub Release
+với 4 asset:
 
 | File | Dùng để |
 |---|---|
@@ -46,8 +47,18 @@ Apple Silicon (build chéo Intel) và tạo GitHub Release với 4 asset:
 
 Có thể chạy lại bằng tay: Actions → release → Run workflow (nhập tag).
 
-**Ký và notarize (tuỳ chọn).** Không có secrets thì app được ký ad-hoc, người tải sẽ
-phải chuột phải → Open. Muốn bản phát hành mở được bình thường, thêm các secrets:
+### Ký Developer ID và notarize (bắt buộc)
+
+Release chỉ được phát hành khi đã ký bằng **Developer ID Application** và notarize.
+Không có secrets thì job `build` **dừng ngay** với lỗi `Thiếu secrets: …` và không có
+release nào được tạo — workflow không bao giờ phát hành bản ký ad-hoc.
+
+Lý do: macOS nhớ quyền Accessibility / Input Monitoring theo *yêu cầu chữ ký* của app.
+Bản ad-hoc có yêu cầu là cdhash, đổi mỗi lần build, nên cài `.dmg`/`.zip` bản mới là
+mất quyền và cả hiệu ứng click lẫn tiếng click tắt. Chữ ký Developer ID giữ nguyên
+yêu cầu giữa các version nên quyền đã cấp vẫn dùng được sau khi cập nhật.
+
+Thêm các secrets trong Settings → Secrets and variables → Actions:
 
 | Secret | Giá trị |
 |---|---|
@@ -58,18 +69,33 @@ phải chuột phải → Open. Muốn bản phát hành mở được bình th�
 | `APPLE_TEAM_ID` | Team ID |
 | `MACOS_NOTARY_PASSWORD` | app-specific password cho notarytool |
 
+Workflow kiểm tra từng bước và fail nếu sai: `MACOS_SIGNING_IDENTITY` phải bắt đầu bằng
+`Developer ID Application: `, chứng chỉ phải có trong keychain sau khi import, bundle
+phải ký đúng chứng chỉ đó kèm hardened runtime (`flags=…runtime`), `codesign --verify
+--strict` phải qua, `notarytool … --wait` phải Accepted, và `spctl --assess` phải báo
+`Notarized Developer ID`.
+
+Cài tay trên máy mình thì không cần secrets: `./package.sh` tự dò chứng chỉ có trong
+keychain (hoặc nhận `CODESIGN_IDENTITY`) và ký bằng chứng chỉ đó. Khi đổi chứng chỉ
+(hoặc ký ad-hoc) thì phải cấp lại quyền trong System Settings → Privacy & Security.
+
 ### Tự kiểm tra bản mới
 
-- Mở panel settings (bấm icon ✦ trên menu bar) sẽ thấy version, ô
-  *Check for updates automatically* (mặc định bật) và nút *Check for updates*.
-- Khi bật, app hỏi GitHub Releases 8 giây sau khi khởi động và tối thiểu 12 giờ một lần
-  (mốc lần cuối lưu trong `NSUserDefaults`).
+- Bấm icon ✦ trên menu bar để mở menu: *Settings…*, *Check for updates automatically*
+  (tick, mặc định bật), *Check for updates…*, *Quit Mac Fireworks*. Panel settings chỉ
+  còn hiệu ứng (skin, dot ở con trỏ, click effect, âm thanh).
+- Khi tick *Check for updates automatically*, app hỏi GitHub Releases 8 giây sau khi
+  khởi động và tối thiểu 12 giờ một lần (mốc lần cuối lưu trong `NSUserDefaults`).
 - Có bản mới → hỏi *Cập nhật ngay*; app tải file `.zip` đúng kiến trúc, thay
   `MacFireworks.app` đang chạy (giữ bản cũ làm backup, lùi lại nếu lỗi) rồi mở lại.
   Nếu không ghi được vào thư mục chứa app, app mở trang tải để cài bằng tay.
 - Không thêm thư viện mạng nào: app gọi `curl` có sẵn của macOS.
-- Sau khi cập nhật, macOS có thể hỏi lại quyền Accessibility / Input Monitoring vì
-  code signature đổi (với chứng chỉ Developer ID ổn định thì không).
+- Bản tải về được **ký lại** bằng đúng danh tính của app đang chạy trước khi thay
+  bundle (`resign_staged` trong `src/update.rs`), nên quyền Accessibility / Input
+  Monitoring đã cấp vẫn khớp yêu cầu chữ ký. Máy không có chứng chỉ nào thì bản mới
+  vẫn ad-hoc và sẽ phải cấp lại quyền.
+- Bản phát hành trên GitHub luôn ký Developer ID + notarize, nên cài tay `.dmg` cũng
+  không làm mất quyền.
 
 ### Windows / Linux
 

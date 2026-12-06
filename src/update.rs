@@ -526,6 +526,71 @@ fn find_app(dir: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Danh tính ký của một bundle (dòng `Authority=` đầu tiên là chứng chỉ lá),
+/// `None` nếu bundle ký ad-hoc.
+fn signing_identity(app: &Path) -> Option<String> {
+    let output = Command::new("/usr/bin/codesign")
+        .args(["-dv", "--verbose=4"])
+        .arg(app)
+        .output()
+        .ok()?;
+    // `codesign -dv` ghi phần chẩn đoán ra stderr
+    let text = String::from_utf8_lossy(&output.stderr);
+    text.lines()
+        .filter_map(|line| line.strip_prefix("Authority="))
+        .map(|line| line.trim().to_string())
+        .find(|line| {
+            line.starts_with("Apple Development: ") || line.starts_with("Developer ID Application: ")
+        })
+}
+
+/// Danh tính ký có sẵn trong keychain — chọn giống `package.sh`.
+fn local_identity() -> Option<String> {
+    let output = Command::new("/usr/bin/security")
+        .args(["find-identity", "-v", "-p", "codesigning"])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let pick = |prefix: &str| {
+        text.lines()
+            .filter_map(|line| line.split('"').nth(1))
+            .find(|name| name.starts_with(prefix))
+            .map(|name| name.to_string())
+    };
+    pick("Apple Development: ").or_else(|| pick("Developer ID Application: "))
+}
+
+/// macOS nhớ quyền Accessibility / Input Monitoring theo *yêu cầu chữ ký* của app,
+/// không theo đường dẫn. Bản phát hành từ CI ký ad-hoc (runner không có chứng chỉ),
+/// nên cập nhật xong là quyền cũ hết khớp: không tạo được event tap và cả hiệu ứng
+/// click lẫn tiếng click tắt ngóm. Ký lại bản mới bằng đúng danh tính của bản đang
+/// chạy (hoặc danh tính có sẵn trên máy) để quyền đã cấp vẫn dùng được.
+fn resign_staged(staged: &Path, current: &Path) -> Result<(), String> {
+    let Some(identity) = signing_identity(current).or_else(local_identity) else {
+        // Máy không có chứng chỉ: bản mới vẫn ad-hoc, người dùng sẽ phải cấp lại quyền.
+        return Ok(());
+    };
+
+    let staged = staged.to_string_lossy().to_string();
+    let mut args = vec!["--force".to_string()];
+    // Bản phát hành (Developer ID) cần hardened runtime + timestamp như `package.sh`
+    if identity.starts_with("Developer ID Application: ") {
+        args.push("--options".to_string());
+        args.push("runtime".to_string());
+        args.push("--timestamp".to_string());
+    }
+    args.push("--sign".to_string());
+    args.push(identity);
+    args.push(staged.clone());
+    run_tool("/usr/bin/codesign", &args)?;
+    run_tool(
+        "/usr/bin/codesign",
+        &["--verify".to_string(), "--strict".to_string(), staged],
+    )
+    .map_err(|err| format!("Chữ ký bản mới không hợp lệ: {err}"))?;
+    Ok(())
+}
+
 /// Thay bundle đang chạy bằng bản mới, giữ bản cũ làm backup để lùi nếu lỗi.
 fn replace_bundle(bundle: &Path, new_app: &Path) -> Result<(), String> {
     let parent = bundle
@@ -550,6 +615,9 @@ fn replace_bundle(bundle: &Path, new_app: &Path) -> Result<(), String> {
         .args(["-dr", "com.apple.quarantine"])
         .arg(&staged)
         .status();
+
+    // Ký lại trước khi thay: xem `resign_staged`
+    resign_staged(&staged, bundle)?;
 
     fs::rename(bundle, &backup).map_err(|err| format!("Không thay được app đang chạy: {err}"))?;
     if let Err(err) = fs::rename(&staged, bundle) {
