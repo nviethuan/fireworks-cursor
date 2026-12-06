@@ -23,16 +23,20 @@ env:
 jobs:
   build:
     name: macOS ${{ matrix.arch }}
-    # macos-14 là runner Apple Silicon; build chéo x86_64 từ đây vẫn chạy bình thường.
-    runs-on: macos-14
+    # GitHub đã ngừng image macOS 14 từ 02/11/2026: job trỏ vào label đã nghỉ sẽ bị
+    # cancel ngay khi xếp hàng ("The configuration 'macos-14-arm64-us-default' is not supported")
+    # trước cả bước checkout. Mỗi kiến trúc chạy trên runner native của nó.
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: aarch64-apple-darwin
             arch: arm64
+            runner: macos-15
           - target: x86_64-apple-darwin
             arch: x64
+            runner: macos-15-intel
     env:
       TAG: ${{ github.event.inputs.tag || github.ref_name }}
       TARGET: ${{ matrix.target }}
