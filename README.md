@@ -52,6 +52,20 @@ Có thể chạy lại bằng tay: Actions → release → Run workflow (nhập 
 Release chỉ được phát hành khi đã ký bằng **Developer ID Application** và notarize.
 Không có secrets thì job `build` **dừng ngay** với lỗi `Thiếu secrets: …` và không có
 release nào được tạo — workflow không bao giờ phát hành bản ký ad-hoc.
+Ngoại lệ duy nhất: chạy tay (Actions → release → Run workflow) và tick **`allow_adhoc`**.
+Khi đó build ký ad-hoc, release bị đánh dấu **prerelease** với tên `<tag> (unsigned)`,
+`/releases/latest` bỏ qua prerelease nên app không tự cập nhật lên bản đó. Push tag
+luôn fail cứng nếu thiếu secrets (input này không có tác dụng với push tag).
+
+Chạy lại **cùng tag** không cần xoá gì: nếu release của tag đã tồn tại (ví dụ bản
+`(unsigned)` từ lần `allow_adhoc`), job `publish` cập nhật tại chỗ — đổi title (bỏ
+`(unsigned)`), tắt prerelease, thay asset cùng tên file và gỡ khối cảnh báo unsigned
+khỏi release notes. Vì vậy có secrets rồi thì chỉ cần chạy lại workflow cho đúng tag
+đó là bản phát hành chuyển thành ký Developer ID + notarize.
+
+Chạy lại bằng **Re-run all jobs** (không phải chỉ re-run job `publish`): re-run riêng
+`publish` không có output `signed` của `build`, nên job đó fail kèm hướng dẫn thay vì
+đoán là bản unsigned và hạ release đã ký xuống prerelease.
 
 Lý do: macOS nhớ quyền Accessibility / Input Monitoring theo *yêu cầu chữ ký* của app.
 Bản ad-hoc có yêu cầu là cdhash, đổi mỗi lần build, nên cài `.dmg`/`.zip` bản mới là

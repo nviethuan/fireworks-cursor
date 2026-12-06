@@ -9,6 +9,12 @@ on:
       tag:
         description: "Tag phát hành, ví dụ v0.2.0 (phải khớp version trong Cargo.toml)"
         required: true
+      # Chỉ có tác dụng khi chạy tay (push tag không truyền input này): cho phép build
+      # ad-hoc để thử, đổi lại release bị đánh dấu prerelease + "(unsigned)".
+      allow_adhoc:
+        description: "Phát hành bản ký ad-hoc (cài tay sẽ mất quyền Accessibility / Input Monitoring)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -27,6 +33,8 @@ jobs:
     # cancel ngay khi xếp hàng ("The configuration 'macos-14-arm64-us-default' is not supported")
     # trước cả bước checkout. Mỗi kiến trúc chạy trên runner native của nó.
     runs-on: ${{ matrix.runner }}
+    outputs:
+      signed: ${{ steps.signing.outputs.signed }}
     strategy:
       fail-fast: false
       matrix:
@@ -40,6 +48,7 @@ jobs:
     env:
       TAG: ${{ github.event.inputs.tag || github.ref_name }}
       TARGET: ${{ matrix.target }}
+      ALLOW_ADHOC: ${{ github.event.inputs.allow_adhoc || 'false' }}
       # `package.sh` đọc CODESIGN_IDENTITY; thiếu biến này nó tự dò keychain và có thể
       # rơi về ký ad-hoc -> mỗi lần cài tay lại mất quyền Accessibility / Input Monitoring.
       CODESIGN_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
@@ -73,6 +82,7 @@ jobs:
       # quyền Accessibility / Input Monitoring trên máy người dùng (TCC so khớp theo
       # yêu cầu chữ ký), nên thà không phát hành còn hơn phát hành bản ad-hoc.
       - name: Kiểm tra secrets ký + notarize
+        id: signing
         run: |
           missing=()
           for name in MACOS_CERT_P12 MACOS_CERT_PASSWORD MACOS_SIGNING_IDENTITY \
@@ -81,10 +91,47 @@ jobs:
               missing+=("$name")
             fi
           done
+
           if [[ ${#missing[@]} -gt 0 ]]; then
+            # Chỉ chấp nhận bản ad-hoc khi người dùng chủ động chọn allow_adhoc khi
+            # chạy tay; push tag không truyền được input này nên vẫn fail cứng.
+            if [[ "$ALLOW_ADHOC" == "true" ]]; then
+              echo "::warning::Thiếu secrets: ${missing[*]}. allow_adhoc=true -> build ad-hoc, phát hành dưới dạng prerelease (unsigned)."
+              {
+                echo "## Bản phát hành ad-hoc (unsigned)"
+                echo
+                echo "Chạy tay với \`allow_adhoc=true\`; thiếu: \`${missing[*]}\`."
+                echo "Cài tay bản này (hoặc cập nhật từ bản trước) sẽ mất quyền Accessibility / Input Monitoring cho tới khi cấp lại."
+              } >> "$GITHUB_STEP_SUMMARY"
+              echo "signed=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+
             echo "::error::Thiếu secrets: ${missing[*]}. Bản phát hành bắt buộc ký Developer ID + notarize; workflow không phát hành app ad-hoc."
+            {
+              echo "## Chưa phát hành: thiếu secrets ký Developer ID / notarize"
+              echo
+              echo "Thiếu: \`${missing[*]}\`"
+              echo
+              echo "Thêm ở **Settings → Secrets and variables → Actions** (New repository secret):"
+              echo
+              echo "| Secret | Giá trị |"
+              echo "|---|---|"
+              echo "| \`MACOS_CERT_P12\` | chứng chỉ **Developer ID Application** (.p12) đã mã hoá base64 |"
+              echo "| \`MACOS_CERT_PASSWORD\` | mật khẩu file .p12 |"
+              echo "| \`MACOS_SIGNING_IDENTITY\` | \`Developer ID Application: Ten (TEAMID)\` |"
+              echo "| \`APPLE_ID\` | Apple ID dùng để notarize |"
+              echo "| \`APPLE_TEAM_ID\` | Team ID (10 ký tự) |"
+              echo "| \`MACOS_NOTARY_PASSWORD\` | app-specific password cho notarytool |"
+              echo
+              echo "Chứng chỉ **Developer ID Application** chỉ có khi tài khoản thuộc Apple Developer Program"
+              echo "(cert \`Apple Development\` không notarize được). Xem README → “Ký Developer ID và notarize”."
+              echo
+              echo "Muốn phát hành thử bằng bản ad-hoc: Run workflow và chọn \`allow_adhoc\`."
+            } >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
+
           case "$MACOS_SIGNING_IDENTITY" in
             "Developer ID Application: "*) ;;
             *)
@@ -92,8 +139,10 @@ jobs:
               exit 1
               ;;
           esac
+          echo "signed=true" >> "$GITHUB_OUTPUT"
 
       - name: Import chứng chỉ ký code
+        if: steps.signing.outputs.signed == 'true'
         run: |
           KEYCHAIN="$RUNNER_TEMP/build.keychain-db"
           CERT="$RUNNER_TEMP/cert.p12"
@@ -112,6 +161,7 @@ jobs:
         run: ./package.sh --target "$TARGET"
 
       - name: Xác minh chữ ký Developer ID
+        if: steps.signing.outputs.signed == 'true'
         run: |
           INFO="$(codesign -dv --verbose=4 dist/MacFireworks.app 2>&1)"
           echo "$INFO" | grep -Fq "Authority=Developer ID Application: " \
@@ -124,6 +174,7 @@ jobs:
           echo "Designated requirement: $(codesign -d -r- dist/MacFireworks.app 2>&1 | tail -n 1)"
 
       - name: Notarize .app
+        if: steps.signing.outputs.signed == 'true'
         run: |
           ditto -c -k --keepParent dist/MacFireworks.app "$RUNNER_TEMP/notarize.zip"
           xcrun notarytool submit "$RUNNER_TEMP/notarize.zip" \
@@ -148,19 +199,119 @@ jobs:
     name: GitHub Release
     needs: build
     runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      # Job này không checkout nên không có git remote: thiếu GH_REPO thì mọi lệnh
+      # `gh release ...` chết với "failed to determine base repo".
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+      SIGNED: ${{ needs.build.outputs.signed }}
     steps:
+      # Re-run riêng job publish thì `needs.build.outputs.signed` rỗng (build không
+      # chạy lại) -> không được đoán là unsigned rồi hạ một release đã ký xuống
+      # prerelease; phải fail và bảo người dùng chạy lại cả workflow.
+      - name: Kiểm tra output signed từ job build
+        run: |
+          case "$SIGNED" in
+            true | false) ;;
+            *)
+              echo "::error::Không có output 'signed' từ job build (giá trị nhận được: '$SIGNED'). Thường là do chỉ re-run job publish — hãy chạy lại TOÀN BỘ workflow (Re-run all jobs) để build chạy lại và xuất 'signed'."
+              {
+                echo "## Chưa phát hành: thiếu kết quả của job build"
+                echo
+                echo "Job \`publish\` chỉ thấy \`signed='$SIGNED'\`. Khi re-run riêng job \`publish\`,"
+                echo "GitHub không chạy lại \`build\` nên không biết bản build là signed hay ad-hoc,"
+                echo "và không được phép đoán (đoán sai sẽ biến release đã ký thành prerelease unsigned)."
+                echo
+                echo "Cách xử lý: **Re-run all jobs** (hoặc Actions → release → Run workflow) để build lại từ đầu."
+              } >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+              ;;
+          esac
+          echo "::notice::signed=$SIGNED"
+
       - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
 
-      - name: Tạo release
-        uses: softprops/action-gh-release@v3
-        with:
-          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
-          name: ${{ github.event.inputs.tag || github.ref_name }}
-          generate_release_notes: true
-          fail_on_unmatched_files: true
-          files: |
-            dist/*.dmg
-            dist/*.zip
+      # Release có thể đã tồn tại cho tag này (lần chạy allow_adhoc trước) -> cập nhật
+      # tại chỗ, không tạo tag/release mới. Bản unsigned bị gắn "(unsigned)" +
+      # prerelease: /releases/latest bỏ qua prerelease nên updater không tự cài nó.
+      - name: Tạo hoặc cập nhật release cho tag
+        run: |
+          shopt -s nullglob
+          FILES=(dist/*.dmg dist/*.zip)
+          if [[ ${#FILES[@]} -eq 0 ]]; then
+            echo "::error::Không có asset nào trong dist"
+            exit 1
+          fi
+
+          if [[ "$SIGNED" == "true" ]]; then
+            TITLE="$TAG"
+            PRERELEASE="false"
+          else
+            TITLE="$TAG (unsigned)"
+            PRERELEASE="true"
+          fi
+
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            echo "::notice::Release $TAG đã tồn tại -> cập nhật tại chỗ (title '$TITLE', prerelease=$PRERELEASE)"
+            gh release edit "$TAG" --title "$TITLE" --prerelease="$PRERELEASE"
+            gh release upload "$TAG" "${FILES[@]}" --clobber
+          else
+            echo "::notice::Tạo release mới cho $TAG (title '$TITLE', prerelease=$PRERELEASE)"
+            gh release create "$TAG" "${FILES[@]}" \
+              --title "$TITLE" --generate-notes --prerelease="$PRERELEASE"
+          fi
+
+      # Cảnh báo nằm trong khối đánh dấu để lần chạy signed sau có thể gỡ ra.
+      - name: Cảnh báo unsigned trong release notes
+        run: |
+          NOTES="$RUNNER_TEMP/notes.md"
+          gh release view "$TAG" --json body --jq '.body // ""' > "$NOTES"
+
+          START='<!-- unsigned-warning -->'
+          END='<!-- /unsigned-warning -->'
+          awk -v start="$START" -v end="$END" '
+            $0 == start { skip = 1; next }
+            $0 == end { skip = 0; next }
+            !skip
+          ' "$NOTES" > "$NOTES.clean"
+
+          if [[ "$SIGNED" != "true" ]]; then
+            {
+              echo "$START"
+              echo "> [!WARNING]"
+              echo "> Bản dựng **unsigned (ad-hoc)**: cài tay hoặc cập nhật từ bản trước sẽ mất quyền"
+              echo "> Accessibility / Input Monitoring cho tới khi cấp lại. App không tự cập nhật lên bản này"
+              echo "> vì đây là prerelease."
+              echo "$END"
+              cat "$NOTES.clean"
+            } > "$NOTES.new"
+          else
+            cp "$NOTES.clean" "$NOTES.new"
+          fi
+
+          # So sánh sau khi chuẩn hoá: bỏ khoảng trắng cuối dòng và các dòng trống ở
+          # cuối file. `gh --jq` luôn thêm newline, body trên GitHub cũng thường có
+          # newline cuối, nên so nguyên file sẽ gọi `gh release edit` lại mọi lần dù
+          # nội dung không đổi.
+          trim_notes() {
+            awk '
+              { sub(/[[:space:]]+$/, ""); line[n++] = $0 }
+              END {
+                last = n - 1
+                while (last >= 0 && line[last] == "") last--
+                for (i = 0; i <= last; i++) print line[i]
+              }
+            ' "$1"
+          }
+          trim_notes "$NOTES" > "$NOTES.cmp"
+          trim_notes "$NOTES.new" > "$NOTES.new.cmp"
+
+          if cmp -s "$NOTES.cmp" "$NOTES.new.cmp"; then
+            echo "::notice::Release notes đã đúng, không cần sửa"
+          else
+            gh release edit "$TAG" --notes-file "$NOTES.new"
+          fi
